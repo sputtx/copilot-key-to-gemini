@@ -83,6 +83,19 @@ Tested on **Lenovo Yoga Pro 7 Gen 11 (Windows 11)**, and works on any Windows 11
 
 ---
 
+## Also in This Series
+
+| Target App | Repository |
+| --- | --- |
+| **Google Gemini** | [copilot-key-to-gemini](https://github.com/sputtx/copilot-key-to-gemini) |
+| **Google Antigravity** | [copilot-key-to-antigravity](https://github.com/sputtx/copilot-key-to-antigravity) |
+| **Anthropic Claude** | [copilot-key-to-claude](https://github.com/sputtx/copilot-key-to-claude) |
+| **OpenAI ChatGPT** | [copilot-key-to-chatgpt](https://github.com/sputtx/copilot-key-to-chatgpt) |
+
+*(Tip: Run only one Copilot-key remapper at a time.)*
+
+---
+
 ## License
 
 [MIT](LICENSE) — free to use, modify, and share.
