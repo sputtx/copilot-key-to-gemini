@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace CopilotToGemini
 {
@@ -20,20 +21,28 @@ namespace CopilotToGemini
         private const int WM_KEYUP = 0x0101;
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_SYSKEYUP = 0x0105;
-        private const int VK_F23 = 0x86; // Standard hardware keycode sent by the Windows 11 Copilot key (LWin+LShift+F23)
-        private const uint LLKHF_INJECTED = 0x10;
+        private const int VK_F23 = 0x86;
         private const int WM_TOGGLE_GEMINI = 0x8001;
+        private const int WM_REHOOK = 0x8002;
         private const uint WM_CLOSE = 0x0010;
 
-        private const int SW_SHOW = 5;
+        private const int SW_SHOWMAXIMIZED = 3;
         private const int SW_MINIMIZE = 6;
         private const int SW_RESTORE = 9;
+        private const uint WPF_RESTORETOMAXIMIZED = 0x0002;
+        private const uint GA_ROOTOWNER = 3;
+        private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_MAXIMIZEBOX = 0x00010000;
+        private const int WS_THICKFRAME = 0x00040000;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
 
         private static IntPtr _hookId = IntPtr.Zero;
         private static LowLevelKeyboardProc _hookProc;
         private static MessageWindow _msgWindow;
         private static bool _f23Down = false;
         private static int _lastTriggerTick = 0;
+        private static int _toggleInFlight = 0;
         private static bool _minimizeMode = false;
 
         private static readonly string GeminiExePath = Path.Combine(
@@ -73,7 +82,8 @@ namespace CopilotToGemini
 
                 _msgWindow = new MessageWindow();
                 _hookProc = HookCallback;
-                _hookId = SetHook(_hookProc);
+                InstallHook();
+                SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
                 try
                 {
@@ -81,12 +91,46 @@ namespace CopilotToGemini
                 }
                 finally
                 {
+                    SystemEvents.PowerModeChanged -= OnPowerModeChanged;
                     if (_hookId != IntPtr.Zero)
                     {
                         UnhookWindowsHookEx(_hookId);
                     }
                     _msgWindow.DestroyHandle();
                 }
+            }
+        }
+
+        private static void InstallHook()
+        {
+            using (Process curProcess = Process.GetCurrentProcess())
+            using (ProcessModule curModule = curProcess.MainModule)
+            {
+                _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc, GetModuleHandle(curModule.ModuleName), 0);
+            }
+        }
+
+        private static void ReinstallHook()
+        {
+            try
+            {
+                if (_hookId != IntPtr.Zero)
+                {
+                    UnhookWindowsHookEx(_hookId);
+                    _hookId = IntPtr.Zero;
+                }
+                _f23Down = false;
+                Interlocked.Exchange(ref _toggleInFlight, 0);
+                InstallHook();
+            }
+            catch { }
+        }
+
+        private static void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode == PowerModes.Resume && _msgWindow != null && _msgWindow.Handle != IntPtr.Zero)
+            {
+                PostMessage(_msgWindow.Handle, WM_REHOOK, IntPtr.Zero, IntPtr.Zero);
             }
         }
 
@@ -101,19 +145,29 @@ namespace CopilotToGemini
             {
                 if (m.Msg == WM_TOGGLE_GEMINI)
                 {
-                    ToggleGemini();
+                    if (Interlocked.CompareExchange(ref _toggleInFlight, 1, 0) == 0)
+                    {
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            try
+                            {
+                                Thread.Sleep(30);
+                                ToggleGemini();
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref _toggleInFlight, 0);
+                            }
+                        });
+                    }
+                    return;
+                }
+                if (m.Msg == WM_REHOOK)
+                {
+                    ReinstallHook();
                     return;
                 }
                 base.WndProc(ref m);
-            }
-        }
-
-        private static IntPtr SetHook(LowLevelKeyboardProc proc)
-        {
-            using (Process curProcess = Process.GetCurrentProcess())
-            using (ProcessModule curModule = curProcess.MainModule)
-            {
-                return SetWindowsHookEx(WH_KEYBOARD_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
             }
         }
 
@@ -122,20 +176,21 @@ namespace CopilotToGemini
             if (nCode >= 0)
             {
                 KBDLLHOOKSTRUCT kbd = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-                // Only inspect VK_F23 (Copilot key); every other keystroke passes through untouched.
-                if (kbd.vkCode == VK_F23 && (kbd.flags & LLKHF_INJECTED) == 0)
+                if (kbd.vkCode == VK_F23)
                 {
                     int msg = wParam.ToInt32();
                     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                     {
                         int now = Environment.TickCount;
-                        if (!_f23Down && unchecked(now - _lastTriggerTick) > 250)
+                        int elapsed = unchecked(now - _lastTriggerTick);
+                        if (_f23Down && elapsed > 800) _f23Down = false;
+                        if (!_f23Down && elapsed > 280)
                         {
                             _f23Down = true;
                             _lastTriggerTick = now;
                             PostMessage(_msgWindow.Handle, WM_TOGGLE_GEMINI, IntPtr.Zero, IntPtr.Zero);
                         }
-                        return (IntPtr)1; // Swallow F23 so Windows Copilot / Search does not open
+                        return (IntPtr)1;
                     }
                     else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
                     {
@@ -147,51 +202,68 @@ namespace CopilotToGemini
             return CallNextHookEx(_hookId, nCode, wParam, lParam);
         }
 
+        private static IntPtr GetRootForegroundWindow()
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return IntPtr.Zero;
+            IntPtr root = GetAncestor(fg, GA_ROOTOWNER);
+            return root != IntPtr.Zero ? root : fg;
+        }
+
+        private static bool IsResizableMainWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return false;
+            if ((GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
+            return (GetWindowLong(hWnd, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)) != 0;
+        }
+
         private static void ToggleGemini()
         {
             try
             {
                 HashSet<uint> geminiPids = GetGeminiProcessIds();
-                IntPtr geminiHwnd = FindGeminiMainWindow(geminiPids);
+                IntPtr targetHwnd = FindGeminiMainWindow(geminiPids);
 
-                // Not running or currently hidden in the system tray -> launch/surface Gemini
-                if (geminiHwnd == IntPtr.Zero)
+                if (targetHwnd == IntPtr.Zero)
                 {
                     LaunchGemini();
                     return;
                 }
 
-                bool isMinimized = IsIconic(geminiHwnd);
-                IntPtr fgHwnd = GetForegroundWindow();
+                if (IsIconic(targetHwnd))
+                {
+                    BringWindowToForeground(targetHwnd, true);
+                    return;
+                }
+
+                IntPtr fgHwnd = GetRootForegroundWindow();
                 uint fgPid = 0;
                 if (fgHwnd != IntPtr.Zero)
                 {
                     GetWindowThreadProcessId(fgHwnd, out fgPid);
                 }
 
-                bool isGeminiForeground = (fgHwnd == geminiHwnd) || (fgPid != 0 && geminiPids.Contains(fgPid));
+                bool isGeminiForeground = fgHwnd != IntPtr.Zero && fgPid != 0 && geminiPids.Contains(fgPid) &&
+                                          IsWindowVisible(fgHwnd) && !IsIconic(fgHwnd);
 
-                if (!isMinimized && isGeminiForeground)
+                if (isGeminiForeground)
                 {
+                    IntPtr toDismiss = IsResizableMainWindow(fgHwnd) ? fgHwnd : targetHwnd;
                     if (_minimizeMode)
                     {
-                        ShowWindow(geminiHwnd, SW_MINIMIZE);
+                        ShowWindowAsync(toDismiss, SW_MINIMIZE);
                     }
                     else
                     {
-                        // Send standard WM_CLOSE (same as clicking 'X') so Gemini hides cleanly to the system tray
-                        PostMessage(geminiHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        PostMessage(toDismiss, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                     }
                 }
                 else
                 {
-                    BringWindowToForeground(geminiHwnd, isMinimized);
+                    BringWindowToForeground(targetHwnd, false);
                 }
             }
-            catch
-            {
-                // Ignore transient errors in background hook handler
-            }
+            catch { }
         }
 
         private static void LaunchGemini()
@@ -201,7 +273,8 @@ namespace CopilotToGemini
                 Process.Start(new ProcessStartInfo
                 {
                     FileName = GeminiExePath,
-                    UseShellExecute = true
+                    WorkingDirectory = Path.GetDirectoryName(GeminiExePath),
+                    UseShellExecute = false
                 });
             }
         }
@@ -211,70 +284,60 @@ namespace CopilotToGemini
             var pids = new HashSet<uint>();
             foreach (Process p in Process.GetProcessesByName("Gemini"))
             {
-                try
-                {
-                    pids.Add((uint)p.Id);
-                }
+                try { pids.Add((uint)p.Id); }
                 catch { }
-                finally
-                {
-                    p.Dispose();
-                }
+                finally { p.Dispose(); }
             }
             return pids;
         }
 
         private static IntPtr FindGeminiMainWindow(HashSet<uint> geminiPids)
         {
-            if (geminiPids.Count == 0)
-            {
-                return IntPtr.Zero;
-            }
+            if (geminiPids.Count == 0) return IntPtr.Zero;
 
-            IntPtr found = IntPtr.Zero;
+            IntPtr bestMain = IntPtr.Zero;
+            int bestScore = -1;
+
             EnumWindows((hWnd, lParam) =>
             {
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
-                if (!geminiPids.Contains(pid))
-                {
-                    return true;
-                }
-
-                if (!IsWindowVisible(hWnd))
-                {
-                    return true;
-                }
+                if (!geminiPids.Contains(pid) || !IsWindowVisible(hWnd)) return true;
+                if (GetWindowTextLength(hWnd) <= 0) return true;
+                if ((GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return true;
 
                 var classSb = new StringBuilder(128);
                 GetClassName(hWnd, classSb, classSb.Capacity);
                 string cls = classSb.ToString();
-                if (!cls.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
+                if (!cls.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase)) return true;
 
-                if (GetWindowTextLength(hWnd) > 0)
+                int score = 10;
+                if ((GetWindowLong(hWnd, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)) != 0) score += 40;
+                if (score > bestScore)
                 {
-                    found = hWnd;
-                    return false;
+                    bestScore = score;
+                    bestMain = hWnd;
                 }
-
                 return true;
             }, IntPtr.Zero);
 
-            return found;
+            return bestMain;
         }
 
         private static void BringWindowToForeground(IntPtr targetHwnd, bool isMinimized)
         {
             if (isMinimized)
             {
-                ShowWindow(targetHwnd, SW_RESTORE);
-            }
-            else
-            {
-                ShowWindow(targetHwnd, SW_SHOW);
+                WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+                wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                if (GetWindowPlacement(targetHwnd, ref wp) && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0)
+                {
+                    ShowWindow(targetHwnd, SW_SHOWMAXIMIZED);
+                }
+                else
+                {
+                    ShowWindow(targetHwnd, SW_RESTORE);
+                }
             }
 
             IntPtr fgHwnd = GetForegroundWindow();
@@ -307,77 +370,46 @@ namespace CopilotToGemini
             }
         }
 
+        [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPLACEMENT
+        {
+            public int length, flags, showCmd;
+            public POINT ptMinPosition, ptMaxPosition;
+            public RECT rcNormalPosition;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct KBDLLHOOKSTRUCT
         {
-            public uint vkCode;
-            public uint scanCode;
-            public uint flags;
-            public uint time;
+            public uint vkCode, scanCode, flags, time;
             public IntPtr dwExtraInfo;
         }
 
         private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
-        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-        private static extern IntPtr GetModuleHandle(string lpModuleName);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsWindowVisible(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsIconic(IntPtr hWnd);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetWindowTextLength(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool BringWindowToTop(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-
-        [DllImport("kernel32.dll")]
-        private static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)] private static extern IntPtr GetModuleHandle(string lpModuleName);
+        [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+        [DllImport("user32.dll", SetLastError = true)] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     }
 }

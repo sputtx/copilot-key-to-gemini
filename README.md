@@ -1,9 +1,11 @@
-# Copilot Key to Gemini (Windows 11)
+﻿# Copilot Key to Gemini (Windows 11)
 
 [![Platform](https://img.shields.io/badge/platform-Windows%2011-0078D6?logo=windows11&logoColor=white)](https://github.com/sputtx/copilot-key-to-gemini)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](https://github.com/sputtx/copilot-key-to-gemini)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+
+> **Looking for an all-in-one System Tray switcher?** Check out **[copilot-key-to-ai](https://github.com/sputtx/copilot-key-to-ai)** to switch between Gemini, ChatGPT, Claude, Antigravity, Perplexity, Cursor, LM Studio, Grok, or any custom .exe/URL with one click!
 Remap the dedicated **Copilot key** on Windows 11 laptops (usually next to `Alt Gr` / `Right Alt`) into an instant toggle for the **Google Gemini desktop app**.
 
 - **Gemini closed, in the system tray, or behind another window** → Opens and focuses Gemini immediately (ready to type).
@@ -87,6 +89,7 @@ Tested on **Lenovo Yoga Pro 7 Gen 11 (Windows 11)**, and works on any Windows 11
 
 | Target App | Repository |
 | --- | --- |
+| **All-in-One Tray Switcher** | **[copilot-key-to-ai](https://github.com/sputtx/copilot-key-to-ai)** |
 | **Google Gemini** | [copilot-key-to-gemini](https://github.com/sputtx/copilot-key-to-gemini) |
 | **Google Antigravity** | [copilot-key-to-antigravity](https://github.com/sputtx/copilot-key-to-antigravity) |
 | **Anthropic Claude** | [copilot-key-to-claude](https://github.com/sputtx/copilot-key-to-claude) |

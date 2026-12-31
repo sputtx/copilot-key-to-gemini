@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Compiles and installs CopilotToGemini locally for the current Windows user (no admin rights required).
 .PARAMETER Minimize
@@ -42,7 +42,7 @@ Get-Process -Name 'CopilotToGemini' -ErrorAction SilentlyContinue | Stop-Process
 Start-Sleep -Milliseconds 300
 
 Write-Host "Compiling CopilotToGemini.exe locally..." -ForegroundColor Cyan
-& $csc /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll /out:$targetExe $sourceFile
+& $csc /nologo /target:winexe /optimize+ /reference:System.Windows.Forms.dll /reference:System.Xml.dll /out:$targetExe $sourceFile
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE."
 }
